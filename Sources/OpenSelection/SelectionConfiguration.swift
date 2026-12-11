@@ -18,6 +18,11 @@ public struct SelectionConfiguration: Sendable, Equatable {
     /// Longer copy-poll deadline for Safari and WebKit browsers.
     public var safariPasteboardCopyTimeout: TimeInterval
 
+    /// Extra polling time after the normal copy window, for sources that write the selection just
+    /// after their base deadline. Reading the late copy still restores the user's clipboard instead
+    /// of leaving the synthetic selection behind.
+    public var lateCopyGrace: TimeInterval
+
     /// Interval (seconds) between settle-retry polls for dynamic web area selections.
     public var webAreaSettleInterval: TimeInterval
 
@@ -76,6 +81,7 @@ public struct SelectionConfiguration: Sendable, Equatable {
         axMaxConcurrentInspects: Int = 4,
         pasteboardCopyTimeout: TimeInterval = 0.25,
         safariPasteboardCopyTimeout: TimeInterval = 0.4,
+        lateCopyGrace: TimeInterval = 0.25,
         webAreaSettleInterval: TimeInterval = 0.05,
         webAreaSettleMaxRetries: Int = 6,
         evidenceSettleInterval: TimeInterval = 0.05,
@@ -94,6 +100,7 @@ public struct SelectionConfiguration: Sendable, Equatable {
         self.axMaxConcurrentInspects = axMaxConcurrentInspects
         self.pasteboardCopyTimeout = pasteboardCopyTimeout
         self.safariPasteboardCopyTimeout = safariPasteboardCopyTimeout
+        self.lateCopyGrace = lateCopyGrace
         self.webAreaSettleInterval = webAreaSettleInterval
         self.webAreaSettleMaxRetries = webAreaSettleMaxRetries
         self.evidenceSettleInterval = evidenceSettleInterval

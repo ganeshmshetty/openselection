@@ -1001,6 +1001,41 @@ final class SelectionRetrievalCoordinatorTests: XCTestCase {
         }
     }
 
+    /// A web page can hit-test a text selection to an embedded image/video/canvas while the page
+    /// still holds real selected text. An I-beam at the gesture plus a web-area ancestor is valid
+    /// weak evidence; the enabled-Copy-menu gate still has to pass before a synthetic ⌘C.
+    func testIBeamGestureOnImageInsideWebAreaIsWeakBrowserEvidence() {
+        let target = AXElementInspector.Target(
+            role: "AXImage",
+            containedInRoles: ["AXWebArea", "AXScrollArea"]
+        )
+        let evidence = SelectionRetrievalCoordinator.copyEvidence(
+            .keyboardCopy,
+            target: target,
+            cursor: .beam,
+            bundleID: "com.google.Chrome",
+            trigger: .doubleClick
+        )
+        XCTAssertEqual(evidence?.reason, "beam-cursor")
+        XCTAssertEqual(evidence?.strength, .weak)
+
+        // The same hit without a text cue, without a web area, or outside a browser stays an
+        // object selection, not text.
+        XCTAssertNil(SelectionRetrievalCoordinator.copyEvidence(
+            .keyboardCopy, target: target, cursor: .arrow,
+            bundleID: "com.google.Chrome", trigger: .doubleClick))
+        XCTAssertNil(SelectionRetrievalCoordinator.copyEvidence(
+            .keyboardCopy,
+            target: AXElementInspector.Target(role: "AXImage"),
+            cursor: .beam, bundleID: "com.google.Chrome", trigger: .doubleClick))
+        XCTAssertNil(SelectionRetrievalCoordinator.copyEvidence(
+            .keyboardCopy, target: target, cursor: .beam,
+            bundleID: "com.figma.Desktop", trigger: .doubleClick))
+        XCTAssertNil(SelectionRetrievalCoordinator.copyEvidence(
+            .keyboardCopy, target: target, cursor: .beam,
+            bundleID: "com.google.Chrome", trigger: .programmatic))
+    }
+
     func testMarkerTextIsTextEvidence() async {
         final class Counter: @unchecked Sendable { var calls = 0 }
         let counter = Counter()
@@ -1800,10 +1835,12 @@ final class SelectionRetrievalCoordinatorTests: XCTestCase {
                     return SelectionResult(text: "gemini response text")
                 }
             )
+            // `.arrow` is an allowed text-context cursor; `.other` is intentionally rejected by
+            // the cursor gate before the AXHostingView evidence path runs.
             let result = await coordinator.retrieve(
                 for: AppIdentity(bundleIdentifier: "com.google.GeminiMacOS"),
                 policy: AppPolicyContext(retrievalMode: .keyboardCopy),
-                cursor: .other,
+                cursor: .arrow,
                 trigger: trigger
             )
             XCTAssertEqual(result?.text, "gemini response text", "\(trigger)")

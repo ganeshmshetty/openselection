@@ -47,4 +47,57 @@ final class PasteboardSnapshotTests: XCTestCase {
         XCTAssertTrue(restored?.types.contains(PasteboardSnapshot.concealedType) == true)
         XCTAssertEqual(restored?.string(forType: .string), "secret")
     }
+
+    @MainActor
+    func testSnapshotCanBeRestoredRepeatedly() {
+        let pasteboard = makePasteboard()
+        pasteboard.setString("reusable text", forType: .string)
+
+        let snapshot = PasteboardSnapshot.capture(pasteboard)
+
+        pasteboard.clearContents()
+        pasteboard.setString("temporary 1", forType: .string)
+        snapshot.restore(to: pasteboard, transientMarkers: true)
+        XCTAssertEqual(pasteboard.string(forType: .string), "reusable text")
+
+        pasteboard.clearContents()
+        pasteboard.setString("temporary 2", forType: .string)
+        snapshot.restore(to: pasteboard, transientMarkers: true)
+        XCTAssertEqual(pasteboard.string(forType: .string), "reusable text")
+    }
+
+    @MainActor
+    func testCaptureSkipsRedundantTiffWhenCompressedImagePresent() {
+        let pasteboard = makePasteboard()
+        let pngType = NSPasteboard.PasteboardType("public.png")
+        let tiffType = NSPasteboard.PasteboardType("public.tiff")
+        let item = NSPasteboardItem()
+        item.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: pngType)
+        item.setData(Data([0x49, 0x49, 0x2A, 0x00]), forType: tiffType)
+        pasteboard.writeObjects([item])
+
+        let snapshot = PasteboardSnapshot.capture(pasteboard)
+        pasteboard.clearContents()
+        snapshot.restore(to: pasteboard, transientMarkers: false)
+
+        let restored = pasteboard.pasteboardItems?.first
+        XCTAssertEqual(restored?.data(forType: pngType), Data([0x89, 0x50, 0x4E, 0x47]))
+        XCTAssertFalse(restored?.types.contains(tiffType) == true)
+    }
+
+    @MainActor
+    func testCaptureKeepsTiffWhenNoCompressedImagePresent() {
+        let pasteboard = makePasteboard()
+        let tiffType = NSPasteboard.PasteboardType("public.tiff")
+        let item = NSPasteboardItem()
+        item.setData(Data([0x49, 0x49, 0x2A, 0x00]), forType: tiffType)
+        pasteboard.writeObjects([item])
+
+        let snapshot = PasteboardSnapshot.capture(pasteboard)
+        pasteboard.clearContents()
+        snapshot.restore(to: pasteboard, transientMarkers: false)
+
+        let restored = pasteboard.pasteboardItems?.first
+        XCTAssertEqual(restored?.data(forType: tiffType), Data([0x49, 0x49, 0x2A, 0x00]))
+    }
 }

@@ -113,7 +113,10 @@ public struct PasteboardCopyEngine {
 
         let resolvedTimeout = timeout ?? Self.pollingTimeout(for: NSWorkspace.shared.frontmostApplication?.bundleIdentifier, configuration: configuration)
         let pollInterval: TimeInterval = 0.001
-        let deadline = Date().addingTimeInterval(resolvedTimeout)
+        // The response window covers a healthy copy. The grace catches a source that copies just
+        // after it (first copy after a focus/IPC settle, a busy renderer): reading it inside this
+        // bounded extension restores the user's clipboard instead of leaving the selection behind.
+        let deadline = Date().addingTimeInterval(resolvedTimeout + configuration.lateCopyGrace)
         var result: SelectionResult?
         // changeCount captured the instant our own synthetic copy was read. The user-copy bail-out
         // below needs it to tell "the user copied something" (their content is now on the pasteboard

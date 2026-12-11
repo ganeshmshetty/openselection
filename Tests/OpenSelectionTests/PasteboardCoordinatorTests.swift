@@ -184,4 +184,37 @@ final class PasteboardCoordinatorTests: XCTestCase {
         coordinator.cancelAndClear(pasteboard: board)
     }
 
+    func testBackToBackSessionsReuseCachedBaselineSnapshotUntilExternalCopy() {
+        let board = createTestPasteboard(initial: "Screenshot Placeholder")
+        defer { board.releaseGlobally() }
+
+        let coordinator = PasteboardCoordinator()
+
+        let first = coordinator.beginSession(priority: .backgroundCapture, pasteboard: board)!
+        XCTAssertEqual(coordinator.snapshotCaptureCount, 1)
+        board.clearContents()
+        board.setString("Selection 1", forType: .string)
+        coordinator.markDirty(for: first)
+        first.restoreImmediately()
+        XCTAssertEqual(board.string(forType: .string), "Screenshot Placeholder")
+
+        let second = coordinator.beginSession(priority: .backgroundCapture, pasteboard: board)!
+        XCTAssertEqual(coordinator.snapshotCaptureCount, 1, "Unchanged baseline must reuse cached snapshot")
+        board.clearContents()
+        board.setString("Selection 2", forType: .string)
+        coordinator.markDirty(for: second)
+        second.restoreImmediately()
+        XCTAssertEqual(board.string(forType: .string), "Screenshot Placeholder")
+
+        board.clearContents()
+        board.setString("New External Copy", forType: .string)
+        let third = coordinator.beginSession(priority: .backgroundCapture, pasteboard: board)!
+        XCTAssertEqual(coordinator.snapshotCaptureCount, 2, "External copy must invalidate cached baseline")
+        board.clearContents()
+        board.setString("Selection 3", forType: .string)
+        coordinator.markDirty(for: third)
+        third.restoreImmediately()
+        XCTAssertEqual(board.string(forType: .string), "New External Copy")
+    }
+
 }
