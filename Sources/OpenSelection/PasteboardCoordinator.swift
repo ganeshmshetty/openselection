@@ -85,9 +85,18 @@ public final class PasteboardCoordinator: Sendable {
         var isExclusive = false
     }
 
+    private struct CachedBaseline {
+        let changeCount: Int
+        let snapshot: PasteboardSnapshot
+    }
+
+    private static let maxCachedSnapshotBytes = 32 * 1024 * 1024
+
     private var states: [NSPasteboard.Name: ActiveState] = [:]
+    private var cachedBaselines: [NSPasteboard.Name: CachedBaseline] = [:]
     private var waiters: [NSPasteboard.Name: [UUID: CheckedContinuation<Void, Never>]] = [:]
     private var waitingUserActions: [NSPasteboard.Name: Int] = [:]
+    internal private(set) var snapshotCaptureCount = 0
 
     public init() {}
 
@@ -151,11 +160,11 @@ public final class PasteboardCoordinator: Sendable {
             guard !existing.isExclusive, priority >= existing.session.priority else { return nil }
             let expected = existing.ownedChangeCount ?? existing.initialChangeCount
             baseline = pasteboard.changeCount == expected
-                ? existing.baselineSnapshot : PasteboardSnapshot.capture(pasteboard)
+                ? existing.baselineSnapshot : captureOrReuseBaseline(for: pasteboard)
             existing.session.markCancelled()
             existing.pendingRestoreTask?.cancel()
         } else {
-            baseline = PasteboardSnapshot.capture(pasteboard)
+            baseline = captureOrReuseBaseline(for: pasteboard)
         }
         let session = PasteboardSession(
             priority: priority,
@@ -215,6 +224,7 @@ public final class PasteboardCoordinator: Sendable {
     /// Call only for unposted operations. Permanent clipboard writes must acquire a user
     /// session first so they cannot overtake a copy/paste event already in flight.
     public func cancelAndClear(pasteboard: NSPasteboard = .general) {
+        cachedBaselines[pasteboard.name] = nil
         guard let state = states[pasteboard.name], !state.isExclusive else { return }
         state.session.markCancelled()
         state.pendingRestoreTask?.cancel()
@@ -226,12 +236,45 @@ public final class PasteboardCoordinator: Sendable {
         states[session.pasteboard.name]?.session.id == session.id && !session.isCancelled
     }
 
+    private func captureOrReuseBaseline(for pasteboard: NSPasteboard) -> PasteboardSnapshot {
+        let name = pasteboard.name
+        let currentCount = pasteboard.changeCount
+        if let cached = cachedBaselines[name], cached.changeCount == currentCount {
+            DiagnosticsHub.shared.log(
+                .trace,
+                .pasteboard,
+                "pasteboard snapshot cache hit",
+                fields: ["changeCount": .int(Int64(currentCount))]
+            )
+            return cached.snapshot
+        }
+        snapshotCaptureCount += 1
+        let snapshot = PasteboardSnapshot.capture(pasteboard)
+        if snapshot.estimatedByteCount <= Self.maxCachedSnapshotBytes {
+            cachedBaselines[name] = CachedBaseline(changeCount: currentCount, snapshot: snapshot)
+        } else {
+            cachedBaselines[name] = nil
+        }
+        return snapshot
+    }
+
     private func handleRestore(for session: PasteboardSession, expectedChangeCount: Int?) {
-        guard let state = states[session.pasteboard.name], isSessionActive(for: session) else { return }
+        let name = session.pasteboard.name
+        guard let state = states[name], isSessionActive(for: session) else { return }
         let expected = expectedChangeCount ?? state.ownedChangeCount ?? state.initialChangeCount
         if state.ownedChangeCount != nil, session.pasteboard.changeCount == expected {
             state.baselineSnapshot.restore(to: session.pasteboard, transientMarkers: true)
             session.didRestore = true
+            if state.baselineSnapshot.estimatedByteCount <= Self.maxCachedSnapshotBytes {
+                cachedBaselines[name] = CachedBaseline(
+                    changeCount: session.pasteboard.changeCount,
+                    snapshot: state.baselineSnapshot
+                )
+            } else {
+                cachedBaselines[name] = nil
+            }
+        } else {
+            cachedBaselines[name] = nil
         }
         finish(session)
     }

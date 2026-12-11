@@ -7,7 +7,7 @@
 import AppKit
 import Foundation
 
-/// Immutable snapshot of pasteboard items that can be restored with transient markers.
+/// Immutable snapshot of pasteboard items that can be restored repeatedly with transient markers.
 @MainActor
 public struct PasteboardSnapshot {
     public static let transientType = NSPasteboard.PasteboardType(rawValue: "org.nspasteboard.TransientType")
@@ -15,35 +15,137 @@ public struct PasteboardSnapshot {
     public static let concealedType = NSPasteboard.PasteboardType(rawValue: "org.nspasteboard.ConcealedType")
     public static let modifiedType = NSPasteboard.PasteboardType(rawValue: "x.nspasteboard.ModifiedType")
 
-    public let items: [NSPasteboardItem]
+    private static let compressedImageTypes: Set<NSPasteboard.PasteboardType> = [
+        NSPasteboard.PasteboardType("public.png"),
+        NSPasteboard.PasteboardType("public.jpeg"),
+        NSPasteboard.PasteboardType("public.heic"),
+        NSPasteboard.PasteboardType("public.heif"),
+        NSPasteboard.PasteboardType("public.webp"),
+        NSPasteboard.PasteboardType("public.gif")
+    ]
 
-    public init(items: [NSPasteboardItem]) {
-        self.items = items
+    private static let redundantUncompressedImageTypes: Set<NSPasteboard.PasteboardType> = [
+        .tiff,
+        NSPasteboard.PasteboardType("public.tiff"),
+        NSPasteboard.PasteboardType("com.apple.pict")
+    ]
+
+    private enum Payload {
+        case data(Data)
+        case string(String)
+        case propertyList(Any)
+
+        var estimatedByteCount: Int {
+            switch self {
+            case .data(let data): return data.count
+            case .string(let string): return string.utf8.count
+            case .propertyList: return 256
+            }
+        }
     }
 
-    /// Captures every type's data off every pasteboard item so the content can be restored verbatim.
-    public static func capture(_ pasteboard: NSPasteboard = .general) -> PasteboardSnapshot {
-        guard let items = pasteboard.pasteboardItems else {
-            return PasteboardSnapshot(items: [])
+    private struct ArchivedItem {
+        let entries: [(NSPasteboard.PasteboardType, Payload)]
+    }
+
+    private let archivedItems: [ArchivedItem]
+    public let estimatedByteCount: Int
+
+    /// Freshly materialized `NSPasteboardItem` copies for callers inspecting snapshot items.
+    public var items: [NSPasteboardItem] {
+        materializeItems()
+    }
+
+    public init(items: [NSPasteboardItem]) {
+        var archived: [ArchivedItem] = []
+        var bytes = 0
+        for item in items {
+            let entries = Self.archiveEntries(from: item)
+            guard !entries.isEmpty else { continue }
+            bytes += entries.reduce(0) { $0 + $1.1.estimatedByteCount }
+            archived.append(ArchivedItem(entries: entries))
         }
-        let copies: [NSPasteboardItem] = items.compactMap { item in
+        self.archivedItems = archived
+        self.estimatedByteCount = bytes
+    }
+
+    private init(archivedItems: [ArchivedItem], estimatedByteCount: Int) {
+        self.archivedItems = archivedItems
+        self.estimatedByteCount = estimatedByteCount
+    }
+
+    private static func archiveEntries(from item: NSPasteboardItem) -> [(NSPasteboard.PasteboardType, Payload)] {
+        let declaredTypes = item.types
+        let hasCompressedImage = declaredTypes.contains { compressedImageTypes.contains($0) }
+        var entries: [(NSPasteboard.PasteboardType, Payload)] = []
+        entries.reserveCapacity(declaredTypes.count)
+        for type in declaredTypes {
+            if hasCompressedImage && redundantUncompressedImageTypes.contains(type) {
+                continue
+            }
+            if let data = item.data(forType: type) {
+                entries.append((type, .data(data)))
+            } else if let string = item.string(forType: type) {
+                entries.append((type, .string(string)))
+            } else if let plist = item.propertyList(forType: type) {
+                entries.append((type, .propertyList(plist)))
+            } else {
+                // Fallback for lazy/promised types providing nil synchronously: register empty Data
+                // so the item retains its declared type in the snapshot rather than being dropped entirely.
+                entries.append((type, .data(Data())))
+            }
+        }
+        return entries
+    }
+
+    private func materializeItems() -> [NSPasteboardItem] {
+        archivedItems.map { archived in
             let copy = NSPasteboardItem()
-            for type in item.types {
-                if let data = item.data(forType: type) {
+            for (type, payload) in archived.entries {
+                switch payload {
+                case .data(let data):
                     copy.setData(data, forType: type)
-                } else if let string = item.string(forType: type) {
+                case .string(let string):
                     copy.setString(string, forType: type)
-                } else if let plist = item.propertyList(forType: type) {
+                case .propertyList(let plist):
                     copy.setPropertyList(plist, forType: type)
-                } else {
-                    // Fallback for lazy/promised types providing nil synchronously: register empty Data
-                    // so the item retains its declared type in the snapshot rather than being dropped entirely.
-                    copy.setData(Data(), forType: type)
                 }
             }
-            return copy.types.isEmpty ? nil : copy
+            return copy
         }
-        return PasteboardSnapshot(items: copies)
+    }
+
+    /// Captures every non-redundant type's data off every pasteboard item so the content can be
+    /// restored verbatim (and reused across multiple restores without re-reading the pasteboard).
+    public static func capture(_ pasteboard: NSPasteboard = .general) -> PasteboardSnapshot {
+        guard let items = pasteboard.pasteboardItems, !items.isEmpty else {
+            return PasteboardSnapshot(archivedItems: [], estimatedByteCount: 0)
+        }
+        let startNanos = DispatchTime.now().uptimeNanoseconds
+        var archived: [ArchivedItem] = []
+        archived.reserveCapacity(items.count)
+        var totalBytes = 0
+        var declaredTypeNames: [String] = []
+        for item in items {
+            declaredTypeNames.append(contentsOf: item.types.map(\.rawValue))
+            let entries = archiveEntries(from: item)
+            guard !entries.isEmpty else { continue }
+            totalBytes += entries.reduce(0) { $0 + $1.1.estimatedByteCount }
+            archived.append(ArchivedItem(entries: entries))
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000.0
+        DiagnosticsHub.shared.log(
+            elapsedMs >= 5.0 ? .debug : .trace,
+            .pasteboard,
+            "pasteboard snapshot captured",
+            fields: [
+                "items": .int(Int64(archived.count)),
+                "bytes": .int(Int64(totalBytes)),
+                "elapsedMs": .int(Int64(elapsedMs.rounded())),
+                "types": .token(declaredTypeNames.joined(separator: ","))
+            ]
+        )
+        return PasteboardSnapshot(archivedItems: archived, estimatedByteCount: totalBytes)
     }
 
     /// Writes the archived items back to the pasteboard.
@@ -54,9 +156,10 @@ public struct PasteboardSnapshot {
     ///     auto-generated markers (empty data) so clipboard managers skip the restore as a user-visible copy.
     public func restore(to pasteboard: NSPasteboard = .general, transientMarkers: Bool = true) {
         pasteboard.clearContents()
-        guard !items.isEmpty else { return }
+        guard !archivedItems.isEmpty else { return }
+        let freshItems = materializeItems()
         if transientMarkers {
-            for item in items {
+            for item in freshItems {
                 item.setData(Data(), forType: Self.transientType)
                 item.setData(Data(), forType: Self.autoGeneratedType)
                 // Never add `concealedType` here: it marks secret content, not a transient restore.
@@ -65,6 +168,6 @@ public struct PasteboardSnapshot {
                 item.setData(Data(), forType: Self.modifiedType)
             }
         }
-        pasteboard.writeObjects(items)
+        pasteboard.writeObjects(freshItems)
     }
 }

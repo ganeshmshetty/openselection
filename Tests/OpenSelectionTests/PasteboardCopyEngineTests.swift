@@ -94,6 +94,45 @@ final class PasteboardCopyEngineTests: XCTestCase {
         XCTAssertEqual(captured?.text, "Original")
     }
 
+    /// A source can write its selection just after the base response window. The bounded late
+    /// grace must still read it and restore the original clipboard instead of leaving it behind.
+    @MainActor
+    func testCopyArrivingAfterBaseWindowIsStillReadAndRestored() async throws {
+        let pasteboard = makePasteboard()
+        pasteboard.setString("Original", forType: .string)
+
+        let engine = PasteboardCopyEngine(configuration: SelectionConfiguration(lateCopyGrace: 0.3))
+        let captured = await engine.capture(pasteboard: pasteboard, timeout: 0.05) {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                pasteboard.clearContents()
+                pasteboard.setString("Late", forType: .string)
+            }
+        }
+
+        XCTAssertEqual(captured?.text, "Late")
+        XCTAssertEqual(pasteboard.string(forType: .string), "Original")
+    }
+
+    /// A landed copy is detected inside the base window; the trigger must run exactly once.
+    @MainActor
+    func testLandedCopyDoesNotTriggerTwice() async throws {
+        let pasteboard = makePasteboard()
+        pasteboard.setString("Original", forType: .string)
+        var attempts = 0
+
+        let engine = PasteboardCopyEngine()
+        let captured = await engine.capture(pasteboard: pasteboard) {
+            attempts += 1
+            pasteboard.clearContents()
+            pasteboard.setString("Copied", forType: .string)
+        }
+
+        XCTAssertEqual(captured?.text, "Copied")
+        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(pasteboard.string(forType: .string), "Original")
+    }
+
     @MainActor
     func testCapturePreservesEveryFlavorIncludingProprietaryTypes() async throws {
         let pasteboard = makePasteboard()
