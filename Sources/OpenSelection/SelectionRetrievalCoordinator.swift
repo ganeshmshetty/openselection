@@ -1149,7 +1149,17 @@ public struct SelectionRetrievalCoordinator: Sendable {
             && target.subRole == "AXHostingView"
             && target.containedInRoles.isDisjoint(with: ["AXImage", "AXCollection", "AXGrid"])
             && trigger.map { selectionGestureTriggers.contains($0) } == true
-        if Self.isNonTextSelectionContext(target), !isStaticTextListGesture, !isHostingViewListGesture { return nil }
+        // Chromium/Firefox can hit-test a text run to an embedded image (a video surface, a canvas,
+        // a poster frame) while the page still holds a real text selection. An I-beam at the
+        // gesture plus a web-area ancestor is text context, not a selected object; the enabled
+        // Copy-menu gate still vets the weak evidence before any synthetic ⌘C is posted.
+        let isWebImageTextGesture = target.role == "AXImage"
+            && target.containedInRoles.contains("AXWebArea")
+            && cursor == .beam
+            && trigger.map { selectionGestureTriggers.contains($0) } == true
+            && bundleID.map(AppMatching.isBrowser) == true
+        if Self.isNonTextSelectionContext(target),
+           !isStaticTextListGesture, !isHostingViewListGesture, !isWebImageTextGesture { return nil }
 
         let isTextControl = target.role.map { textEvidenceRoles.contains($0) } == true
             || !target.containedInRoles.isDisjoint(with: textEvidenceRoles)
